@@ -2191,7 +2191,7 @@ local inputGen = 0
 local pendingText = ""
 local todoCategoryFilterKind = "all"
 local todoCategoryFilterName = ""
-local todoUi = { popoverRenderer = {}, draft = "", draftGen = 0, scrollOffset = 0 }
+local todoUi = { popoverRenderer = {}, draft = "", draftGen = 0, selectedTaskIdentity = nil }
 
 local function taskIdentity(task)
   if task.id ~= "" then
@@ -2214,15 +2214,15 @@ local function setTodoCategoryFilter(kind, name)
   closeTodoCategoryPopover()
   todoCategoryFilterKind = kind
   todoCategoryFilterName = name or ""
-  todoUi.scrollOffset = 0
   animateView(2, 0.12)
   update()
 end
 
-local function toggleTodoCategoryPopover(kind, ref, showCreate)
+local function toggleTodoCategoryPopover(kind, ref, showCreate, anchor)
   local identity = ref and taskIdentity(ref) or nil
   if todoUi.categoryPopover ~= nil and todoUi.categoryPopover.kind == kind
-      and todoUi.categoryPopover.taskIdentity == identity and todoUi.categoryPopover.showCreate == (showCreate == true) then
+      and todoUi.categoryPopover.taskIdentity == identity and todoUi.categoryPopover.showCreate == (showCreate == true)
+      and todoUi.categoryPopover.anchor == (anchor or (showCreate == true and "new-category" or kind)) then
     closeTodoCategoryPopover()
   else
     todoUi.draft = ""
@@ -2231,7 +2231,7 @@ local function toggleTodoCategoryPopover(kind, ref, showCreate)
       kind = kind,
       task = ref,
       taskIdentity = identity,
-      anchor = showCreate == true and "new-category" or kind,
+      anchor = anchor or (showCreate == true and "new-category" or kind),
       showCreate = showCreate == true,
       message = nil,
     }
@@ -2379,9 +2379,8 @@ local function todoPriority(task)
   return "on_surface_variant"
 end
 
-local function todoRow(task, expanded, wide)
+local function todoRow(task, expanded, selected)
   local identity = taskIdentity(task)
-  local priority = PRIORITY_NAMES[task.pr] or "Custom priority"
   local tone = todoPriority(task)
   local children = {
     ui.button({
@@ -2396,37 +2395,20 @@ local function todoRow(task, expanded, wide)
     }),
   }
   if expanded then
-    table.insert(children, ui.button({
-      key = "task-category-" .. task.idx, text = task.category or "Uncategorized",
-      glyph = "chevron-down", width = wide and 176 or 132, controlSize = "sm",
-      variant = task.category ~= nil and "secondary" or "ghost",
-      tooltip = "Choose a category (click or right-click)",
-      onClick = function() toggleTodoCategoryPopover("task", task, false) end,
-      onRightClick = function() toggleTodoCategoryPopover("task", task, false) end,
-    }))
-    table.insert(children, ui.row({
-      width = 76, height = 32, gap = 4, paddingH = 6, align = "center", radius = 8,
-      fill = "surface_container_high", tooltip = priority .. " · Click to change priority",
-      onClick = function() cyclePriority(task) end,
-    }, {
-      ui.glyph({ name = "flag", size = 15, color = tone }),
-      wide and ui.label({ text = priority, fontSize = 11, color = "on_surface_variant" }) or nil,
-    }))
-    table.insert(children, ui.button({
-      key = "task-remove-" .. task.idx, glyph = "trash", variant = "ghost", controlSize = "sm",
-      width = 32, tooltip = "Remove task", onClick = function() deleteTask(task) end,
-    }))
-    table.insert(children, ui.button({
-      key = "task-description-" .. task.idx, width = 76,
-      text = "Details", glyph = "notes", controlSize = "sm", variant = task.description ~= "" and "secondary" or "ghost",
-      tooltip = task.description ~= "" and "Edit task description" or "Add task description",
+    table.insert(children, ui.glyph({ name = "chevron-right", size = 15, color = selected and "primary" or "on_surface_variant" }))
+    return ui.row({
+      key = "task-" .. task.idx, height = 40, gap = 4, paddingH = 4,
+      align = "center", radius = 8,
+      fill = selected and "secondary_container" or "surface_container_high/0.65",
       onClick = function()
-        closeTodoCategoryPopover()
-        todoUi.descriptionOpenKey = todoUi.descriptionOpenKey == identity and nil or identity
-        todoUi.descriptionErrorKey = nil
-        update()
+        if todoUi.selectedTaskIdentity ~= identity then
+          closeTodoCategoryPopover()
+          todoUi.selectedTaskIdentity = identity
+          todoUi.descriptionErrorKey = nil
+          update()
+        end
       end,
-    }))
+    }, children)
   elseif task.category ~= nil then
     table.insert(children, ui.row({
       width = 104, height = 26, gap = 4, paddingH = 6, align = "center", radius = 8,
@@ -2441,27 +2423,10 @@ local function todoRow(task, expanded, wide)
   elseif task.pr >= 3 then
     table.insert(children, ui.glyph({ name = "flag", size = 14, color = tone }))
   end
-  local row = ui.row({
-    key = "task-" .. task.idx, height = expanded and 40 or 34, gap = 4, paddingH = 4,
+  return ui.row({
+    key = "task-" .. task.idx, height = 34, gap = 4, paddingH = 4,
     align = "center", radius = 8, fill = "surface_container_high/0.65",
   }, children)
-  if expanded and todoUi.descriptionOpenKey == identity then
-    local inputKey = "task-description-input-" .. identity
-    local saveFailed = todoUi.descriptionErrorKey == identity
-    return ui.column({ key = "task-block-" .. identity, gap = 4, paddingH = 4 }, {
-      row,
-      ui.input({
-        key = inputKey, value = task.description, multiline = true, height = 64,
-        frameVisible = false, placeholder = "Add a description…", fontSize = 12,
-        onChange = function(value) setTaskDescription(task, value) end,
-      }),
-      ui.label({
-        text = saveFailed and "Could not save this description" or "Saved as you type",
-        fontSize = 10, color = saveFailed and "error" or "on_surface_variant", maxLines = 1,
-      }),
-    })
-  end
-  return row
 end
 
 local function quickTaskInput()
@@ -2494,7 +2459,7 @@ local function todoCategoryFilter()
     key = "todo-category-filter", text = "Filter · " .. label,
     glyph = "chevron-down", controlSize = "sm",
     variant = todoCategoryFilterKind == "all" and "outline" or "secondary",
-    flexGrow = 1, tooltip = "Filter tasks by category",
+    width = 240, tooltip = "Filter tasks by category",
     onClick = function() toggleTodoCategoryPopover("filter", nil, false) end,
     onRightClick = function() toggleTodoCategoryPopover("filter", nil, false) end,
   })
@@ -2506,46 +2471,157 @@ local function todoCard(width, height, expanded)
   local children = { sectionTitle("list-check", "To do", not expanded and count or nil, nil, "todo") }
   if expanded or height >= 149 then table.insert(children, quickTaskInput()) end
 
-  local rows = {}
-  if loaded then
-    local wide = width >= 560
-    if expanded then
-      table.insert(children, ui.row({ height = 32, gap = 6, align = "center" }, {
-        todoCategoryFilter(),
-        ui.button({
-          text = "New category", glyph = "plus", controlSize = "sm", variant = "secondary", width = 132,
-          tooltip = "Create a task category",
-          onClick = function() toggleTodoCategoryPopover("filter", nil, true) end,
-          onRightClick = function() toggleTodoCategoryPopover("filter", nil, true) end,
-        }),
-      }))
-      local function tab(id, text)
-        local active = todoFilter == id
-        return ui.button({
-          key = "todo-tab-" .. id, text = text, controlSize = "sm",
-          variant = active and "primary" or "ghost", glyph = active and "check" or "",
-          onClick = function()
-            closeTodoCategoryPopover()
-            todoUi.scrollOffset = 0
-            todoFilter = id
-            animateView(2, 0.08)
-            update()
-          end,
-        })
-      end
-      table.insert(children, ui.row({ height = 32, gap = 6 }, {
-        tab("open", "Open (" .. todo.open .. ")"),
-        tab("done", "Completed (" .. todo.done .. ")"),
-      }))
+  if expanded then
+    local visibleTasks = {}
+    if loaded then
       for _, task in ipairs(todo.items) do
         local categoryMatches = todoCategoryFilterKind == "all"
           or (todoCategoryFilterKind == "uncategorized" and task.category == nil)
           or (todoCategoryFilterKind == "category" and task.category == todoCategoryFilterName)
         if categoryMatches and task.done == (todoFilter == "done") then
-          table.insert(rows, todoRow(task, true, wide))
+          table.insert(visibleTasks, task)
         end
       end
+    end
+
+    local selectedTask
+    for _, task in ipairs(visibleTasks) do
+      if taskIdentity(task) == todoUi.selectedTaskIdentity then
+        selectedTask = task
+        break
+      end
+    end
+    if selectedTask == nil then
+      selectedTask = visibleTasks[1]
+      todoUi.selectedTaskIdentity = selectedTask and taskIdentity(selectedTask) or nil
+      todoUi.descriptionErrorKey = nil
+    end
+
+    local function tab(id, label)
+      local active = todoFilter == id
+      return ui.button({
+        key = "todo-tab-" .. id, text = label, controlSize = "sm",
+        variant = active and "primary" or "ghost", glyph = active and "check" or "",
+        onClick = function()
+          closeTodoCategoryPopover()
+          todoFilter = id
+          todoUi.descriptionErrorKey = nil
+          animateView(2, 0.08)
+          update()
+        end,
+      })
+    end
+    table.insert(children, ui.row({ height = 32, gap = 6, align = "center" }, {
+      todoCategoryFilter(),
+      tab("open", "Open (" .. tostring(todo and todo.open or 0) .. ")"),
+      tab("done", "Completed (" .. tostring(todo and todo.done or 0) .. ")"),
+    }))
+
+    local rows = {}
+    for _, task in ipairs(visibleTasks) do
+      table.insert(rows, todoRow(task, true, taskIdentity(task) == todoUi.selectedTaskIdentity))
+    end
+
+    local empty = todo == nil and "Loading…"
+      or not loaded and "Add your first task"
+      or todoFilter == "done" and "No completed tasks"
+      or todoCategoryFilterKind == "category" and ("No tasks in " .. todoCategoryFilterName)
+      or todoCategoryFilterKind == "uncategorized" and "No uncategorized tasks"
+      or "All caught up"
+    local innerWidth = math.max(1, width - 20)
+    local split = innerWidth >= 840
+    local listWidth = split and math.min(480, math.max(300, math.floor((innerWidth - 10) * 0.42))) or nil
+    local listHeight = math.min(156, math.max(96, math.floor((height - 140) * 0.40)))
+    local listPane = ui.column({
+      width = listWidth,
+      height = not split and listHeight or nil,
+      gap = 6,
+    }, {
+      ui.row({ height = 20, gap = 6, align = "center" }, {
+        ui.label({ text = "Tasks", fontSize = 12, fontWeight = "bold", color = "on_surface", flexGrow = 1 }),
+        ui.label({ text = tostring(#visibleTasks), fontSize = 10, color = "on_surface_variant" }),
+      }),
+      #rows > 0 and ui.scroll({
+        key = "todo-list-" .. todoFilter .. "-" .. todoCategoryFilterKind .. "-" .. todoCategoryFilterName,
+        flexGrow = 1, gap = 5,
+      }, rows) or ui.label({ text = empty, flexGrow = 1, fontSize = 12, color = "on_surface_variant", maxLines = 2 }),
+    })
+
+    local detailPanel
+    if selectedTask ~= nil then
+      local identity = taskIdentity(selectedTask)
+      local priority = PRIORITY_NAMES[selectedTask.pr] or "Custom priority"
+      local tone = todoPriority(selectedTask)
+      local saveFailed = todoUi.descriptionErrorKey == identity
+      detailPanel = ui.column({
+        flexGrow = 1, gap = 8, padding = 10,
+        fill = "surface_container_high/0.6", radius = 12,
+        border = "outline_variant/0.5", borderWidth = 1,
+      }, {
+        ui.row({ height = 44, gap = 8, align = "center" }, {
+          ui.column({ gap = 2, flexGrow = 1 }, {
+            ui.label({ text = selectedTask.text, fontSize = 15, fontWeight = "semibold", color = "on_surface", maxLines = 2 }),
+            ui.label({ text = selectedTask.done and "Completed task" or "Open task", fontSize = 10, color = "on_surface_variant", maxLines = 1 }),
+          }),
+        }),
+        ui.row({ height = 32, gap = 6, align = "center" }, {
+          ui.button({
+            key = "detail-category-" .. selectedTask.idx,
+            text = selectedTask.category or "Uncategorized", glyph = "chevron-down",
+            width = 184, height = 32, controlSize = "sm",
+            variant = selectedTask.category ~= nil and "secondary" or "ghost",
+            tooltip = "Choose a category",
+            onClick = function() toggleTodoCategoryPopover("task", selectedTask, false, "detail") end,
+            onRightClick = function() toggleTodoCategoryPopover("task", selectedTask, false, "detail") end,
+          }),
+          ui.row({
+            width = 92, height = 32, gap = 4, paddingH = 6, align = "center", radius = 8,
+            fill = "surface_container", tooltip = priority .. " · Click to change priority",
+            onClick = function() cyclePriority(selectedTask) end,
+          }, {
+            ui.glyph({ name = "flag", size = 14, color = tone }),
+            ui.label({ text = priority, fontSize = 10, color = "on_surface_variant", maxLines = 1, flexGrow = 1 }),
+          }),
+          ui.button({
+            key = "detail-remove-" .. selectedTask.idx, glyph = "trash", width = 32, height = 32,
+            variant = "ghost", controlSize = "sm", tooltip = "Remove task",
+            onClick = function() deleteTask(selectedTask) end,
+          }),
+        }),
+        ui.separator({ thickness = 1, color = "outline_variant/0.6", spacing = 1 }),
+        ui.label({ text = "Description", height = 18, fontSize = 12, fontWeight = "semibold", color = "on_surface_variant" }),
+        ui.input({
+          key = "task-description-input-" .. identity,
+          value = selectedTask.description, multiline = true, flexGrow = 1,
+          frameVisible = false, placeholder = "Add a description…", fontSize = 12,
+          onChange = function(value) setTaskDescription(selectedTask, value) end,
+        }),
+        ui.label({
+          text = saveFailed and "Could not save this description" or "Saved as you type",
+          height = 14, fontSize = 10, color = saveFailed and "error" or "on_surface_variant", maxLines = 1,
+        }),
+      })
     else
+      detailPanel = ui.column({
+        flexGrow = 1, gap = 8, padding = 12,
+        fill = "surface_container_high/0.35", radius = 12,
+        border = "outline_variant/0.35", borderWidth = 1,
+        align = "center", justify = "center",
+      }, {
+        ui.glyph({ name = "note", size = 20, color = "on_surface_variant" }),
+        ui.label({ text = "Choose a task", fontSize = 13, fontWeight = "medium", color = "on_surface_variant" }),
+        ui.label({ text = "Its description will appear here.", fontSize = 11, color = "on_surface_variant", maxLines = 1 }),
+      })
+    end
+
+    if split then
+      table.insert(children, ui.row({ flexGrow = 1, gap = 10, align = "stretch" }, { listPane, detailPanel }))
+    else
+      table.insert(children, ui.column({ flexGrow = 1, gap = 8 }, { listPane, detailPanel }))
+    end
+  else
+    local rows = {}
+    if loaded then
       local open = {}
       for _, task in ipairs(todo.items) do
         if not task.done and (todo.nextTask == nil or task.idx ~= todo.nextTask.idx) then table.insert(open, task) end
@@ -2557,28 +2633,14 @@ local function todoCard(width, height, expanded)
       if todo.nextTask ~= nil then table.insert(open, 1, todo.nextTask) end
       for _, task in ipairs(open) do table.insert(rows, todoRow(task, false, false)) end
     end
-  end
-  local empty = todo == nil and "Loading…"
-    or not loaded and "Add your first task"
-    or expanded and #rows == 0 and todoCategoryFilterKind == "category" and ("No tasks in " .. todoCategoryFilterName)
-    or expanded and #rows == 0 and todoCategoryFilterKind == "uncategorized" and "No uncategorized tasks"
-    or expanded and #rows == 0 and todoFilter == "done" and "No completed tasks"
-    or "All caught up"
-  if #rows == 0 then
-    table.insert(children, ui.label({ text = empty, height = 21, fontSize = 12, color = "on_surface_variant", maxLines = 1 }))
-  elseif expanded or height >= 174 then
-    table.insert(children, ui.scroll({
-      key = "todo-list-" .. (expanded and (todoFilter .. "-" .. todoCategoryFilterKind .. "-" .. todoCategoryFilterName) or "grid"),
-      gap = 5, flexGrow = 1,
-      onScroll = function(offset)
-        todoUi.scrollOffset = tonumber(offset) or 0
-        if todoUi.categoryPopover ~= nil and todoUi.categoryPopover.kind == "task" then
-          update()
-        end
-      end,
-    }, rows))
-  else
-    table.insert(children, rows[1])
+    if #rows == 0 then
+      local empty = todo == nil and "Loading…" or not loaded and "Add your first task" or "All caught up"
+      table.insert(children, ui.label({ text = empty, height = 21, fontSize = 12, color = "on_surface_variant", maxLines = 1 }))
+    elseif height >= 174 then
+      table.insert(children, ui.scroll({ key = "todo-list-grid", gap = 5, flexGrow = 1 }, rows))
+    else
+      table.insert(children, rows[1])
+    end
   end
   return card({ flexGrow = 1, padding = 10, gap = expanded and 8 or 5, clip = true }, children)
 end
@@ -3017,41 +3079,25 @@ local function cachedTodoCard(width, height)
   local filter = expanded and todoFilter or nil
   local categoryKind = expanded and todoCategoryFilterKind or nil
   local categoryName = expanded and todoCategoryFilterName or nil
-  local descriptionOpen = expanded and todoUi.descriptionOpenKey or nil
+  local selectedTaskIdentity = expanded and todoUi.selectedTaskIdentity or nil
   local descriptionError = expanded and todoUi.descriptionErrorKey or nil
   if todoCache == nil or todoCache.todo ~= todo or todoCache.width ~= width or todoCache.height ~= height
       or todoCache.inputGen ~= inputGen or todoCache.expanded ~= expanded or todoCache.filter ~= filter
       or todoCache.categoryKind ~= categoryKind or todoCache.categoryName ~= categoryName
-      or todoCache.descriptionOpen ~= descriptionOpen or todoCache.descriptionError ~= descriptionError then
+      or todoCache.selectedTaskIdentity ~= selectedTaskIdentity or todoCache.descriptionError ~= descriptionError then
+    local node = todoCard(width, height, expanded)
     todoCache = {
       todo = todo, width = width, height = height, inputGen = inputGen, expanded = expanded, filter = filter,
       categoryKind = categoryKind, categoryName = categoryName,
-      descriptionOpen = descriptionOpen, descriptionError = descriptionError,
-      node = todoCard(width, height, expanded),
+      selectedTaskIdentity = expanded and todoUi.selectedTaskIdentity or nil,
+      descriptionError = expanded and todoUi.descriptionErrorKey or nil,
+      node = node,
     }
   end
   return todoCache.node
 end
 
 do
-local function todoTaskRowOffset(ref)
-  if todo == nil or not todo.ok then return 0 end
-  local wanted = taskIdentity(ref)
-  local offset = 0
-  for _, task in ipairs(todo.items) do
-    local categoryMatches = todoCategoryFilterKind == "all"
-      or (todoCategoryFilterKind == "uncategorized" and task.category == nil)
-      or (todoCategoryFilterKind == "category" and task.category == todoCategoryFilterName)
-    if categoryMatches and task.done == (todoFilter == "done") then
-      local identity = taskIdentity(task)
-      if identity == wanted then return offset end
-      local rowHeight = todoUi.descriptionOpenKey == identity and 128 or 40
-      offset = offset + rowHeight + 5
-    end
-  end
-  return 0
-end
-
 todoUi.popoverRenderer.node = function()
   local popover = todoUi.categoryPopover
   if popover == nil then return nil, 0, 0 end
@@ -3200,12 +3246,14 @@ todoUi.popoverRenderer.position = function(c, menuWidth, menuHeight)
     anchorTop = cardTop + c.pad + bodyTop + toolbarTop - bodyTop
     anchorBottom = anchorTop + 32
   elseif todoUi.categoryPopover.kind == "task" then
-    -- Fixed trailing row controls make the category button's right edge stable
-    -- even while task names vary.
-    x = cardLeft + c.pad + bodyWidth - 386
-    anchorTop = cardTop + c.pad + bodyTop + todoTop - bodyTop + 32 + 8 + 32 + 8 + 32 + 8 + 32 + 8
-      + todoTaskRowOffset(todoUi.categoryPopover.task) - todoUi.scrollOffset
-    anchorBottom = anchorTop + 40
+    local innerWidth = math.max(1, bodyWidth - 20)
+    local split = innerWidth >= 840
+    local listWidth = split and math.min(480, math.max(300, math.floor((innerWidth - 10) * 0.42))) or nil
+    local workTop = cardTop + c.pad + bodyTop + 10 + 32 + 8 + 32 + 8 + 32 + 8
+    local detailTop = split and workTop or workTop + math.min(156, math.max(96, math.floor((c.bodyHeight - 140) * 0.40))) + 8
+    x = split and (cardLeft + c.pad + listWidth + 30) or (cardLeft + c.pad + 20)
+    anchorTop = detailTop + 10 + 44 + 8
+    anchorBottom = anchorTop + 32
   else
     x = cardLeft + c.pad + 10
     anchorTop = cardTop + c.pad + bodyTop + toolbarTop - bodyTop

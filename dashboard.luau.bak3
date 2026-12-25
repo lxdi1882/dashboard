@@ -17,6 +17,8 @@ local profile = noctalia.state.get("profile")
 local gridCache = nil
 local gridKey = ""
 local hoverDay = nil -- { d = "YYYY-MM-DD", c = count }
+local ghLoading = false
+local ghLoadingSince = 0
 local loadingMore = false
 local loadingSince = 0
 
@@ -34,13 +36,51 @@ end)
 noctalia.state.watch("events", function(v) events = v end)
 noctalia.state.watch("uptime", function(v) uptimeSec = v end)
 noctalia.state.watch("profile", function(v) profile = v end)
+local ghCommits = noctalia.state.get("gh_commits")
+noctalia.state.watch("gh_commits", function(v) ghCommits = v end)
+noctalia.state.watch("gh_done", function(_) ghLoading = false end)
 
 ------------------------------------------------------------------ actions
 
-local function closeDash()
+-- open/close animation: fade + slide, driven by time so it still lands if frame ticks are missed
+local ANIM_MS = 150
+local SLIDE = 28 -- spacer height; the card moves half of this
+local animStart = noctalia.nowMs()
+local animClosing = false
+layer.setNeedsFrameTick(true)
+
+local function animProgress()
+  local t = math.min(1, math.max(0, (noctalia.nowMs() - animStart) / ANIM_MS))
+  local e = 1 - (1 - t) * (1 - t) * (1 - t)
+  if animClosing then
+    return 1 - e
+  end
+  return e
+end
+
+local function finishClose()
   noctalia.state.set("close_req", noctalia.nowMs()) -- the service owns the open/closed flag
   noctalia.layer.hide("screen")
 end
+
+local function closeDash()
+  if animClosing then
+    return
+  end
+  animClosing = true
+  animStart = noctalia.nowMs()
+  layer.setNeedsFrameTick(true)
+  update()
+end
+
+-- the service asks for an animated close (keybind / IPC)
+local lastAnimClose = noctalia.state.get("anim_close") or 0
+noctalia.state.watch("anim_close", function(v)
+  if v ~= nil and v ~= lastAnimClose then
+    lastAnimClose = v
+    closeDash()
+  end
+end)
 
 local function openUrl(url)
   if url ~= nil and url ~= "" then
@@ -115,7 +155,7 @@ end
 
 ------------------------------------------------------------------ small UI pieces
 
-local function sectionTitle(glyph, text, right)
+local function sectionTitle(glyph, text, right, action)
   local children = {
     ui.glyph({ name = glyph, size = 18, color = "primary" }),
     ui.label({ text = text, fontSize = 15, fontWeight = "bold", color = "on_surface" }),
@@ -123,6 +163,9 @@ local function sectionTitle(glyph, text, right)
   }
   if right ~= nil then
     table.insert(children, ui.label({ text = right, fontSize = 12, color = "on_surface_variant" }))
+  end
+  if action ~= nil then
+    table.insert(children, action)
   end
   return ui.row({ gap = 8, align = "center" }, children)
 end
@@ -236,6 +279,31 @@ local function buildGrid(cell, gap)
   return ui.row({ gap = gap, align = "start" }, cols)
 end
 
+local function ghRefreshButton()
+  if ghLoading and os.time() - ghLoadingSince > 15 then
+    ghLoading = false
+  end
+  if ghLoading then
+    local dots = string.rep(".", os.time() % 3 + 1)
+    return ui.row({ gap = 6, align = "center" }, {
+      ui.glyph({ name = "loader-2", size = 14, color = "primary" }),
+      ui.label({ text = "Updating" .. dots, fontSize = 11, color = "on_surface_variant" }),
+    })
+  end
+  return ui.button({
+    glyph = "refresh",
+    variant = "ghost",
+    controlSize = "sm",
+    tooltip = "Refresh GitHub data",
+    onClick = function()
+      ghLoading = true
+      ghLoadingSince = os.time()
+      noctalia.state.set("gh_req", noctalia.nowMs())
+      update()
+    end,
+  })
+end
+
 -- The card is sized to its graph (not stretched across the column). Returns the card.
 local function githubCard(inner, cell, gap, cardWidth)
   local body
@@ -261,6 +329,9 @@ local function githubCard(inner, cell, gap, cardWidth)
       stat(gh.best .. (gh.best == 1 and " day" or " days"), "longest"),
       stat(tostring(gh.maxDay), "best day"),
     }
+    if ghCommits ~= nil and ghCommits.ok == true and ghCommits.user == noctalia.getConfig("github_user") then
+      table.insert(statsRow, stat(tostring(ghCommits.n), "commits · " .. ghCommits.year))
+    end
     table.insert(statsRow, ui.spacer({ flexGrow = 1 }))
     if inner >= 440 then
       local legend = { ui.label({ text = "Less", fontSize = 10, color = "on_surface_variant" }) }
@@ -279,10 +350,10 @@ local function githubCard(inner, cell, gap, cardWidth)
   if hoverDay ~= nil then
     right = hoverDay.c .. (hoverDay.c == 1 and " contribution" or " contributions") .. " · " .. os.date("%a, %b %d", dateToTime(hoverDay.d))
   elseif gh ~= nil and gh.ok == true then
-    right = gh.total .. " this year"
+    right = gh.total .. " contributions · past year"
   end
   return card({ width = cardWidth, padding = 14, gap = 8 }, {
-    sectionTitle("brand-github", "GitHub · " .. tostring(noctalia.getConfig("github_user")), right),
+    sectionTitle("brand-github", "GitHub · " .. tostring(noctalia.getConfig("github_user")), right, ghRefreshButton()),
     body,
   })
 end
@@ -402,6 +473,12 @@ end
 
 local screenRange = "today" -- "today" | "3d" | "14d"
 local screenSel = nil -- selected day "YYYY-MM-DD" (3d / 14d views)
+local screenFocus = false -- apps list expanded to fill the card
+noctalia.state.watch("visible", function(v)
+  if not v then
+    screenFocus = false
+  end
+end)
 local RANGES = {
   { k = "today", label = "Today", n = 1 },
   { k = "3d", label = "3 days", n = 3 },
@@ -409,6 +486,8 @@ local RANGES = {
 }
 
 local CHART_H = 84
+local AVATAR = 68
+local HERO_FS = 28
 
 -- one single-colour bar; the peak is solid, everything else is dimmed
 local function bar(sec, maxSec, width, key, tip, isPeak, onClick)
@@ -503,6 +582,8 @@ local function screenCard(innerW)
   local rows = {}
   local listRows = {}
   local listTitle = nil
+  local otherSec = 0
+  local focusTotal, focusLabel = 0, ""
 
   if screen == nil then
     table.insert(rows, screenMessage("Loading…", innerW))
@@ -593,9 +674,10 @@ local function screenCard(innerW)
       statLabel, statValue = "apps used", tostring(n)
       heroLabel = "total · " .. selDay.label .. " " .. string.sub(selDay.d, 9, 10)
     end
+    focusTotal, focusLabel = total, heroLabel
     table.insert(rows, ui.row({ align = "end", gap = 8 }, {
       ui.column({ gap = 0 }, {
-        ui.label({ text = fmtDur(total), fontSize = 28, fontWeight = "bold", color = "on_surface" }),
+        ui.label({ text = fmtDur(total), fontSize = HERO_FS, fontWeight = "bold", color = "on_surface" }),
         ui.label({ text = heroLabel, fontSize = 11, color = "on_surface_variant" }),
       }),
       ui.spacer({ flexGrow = 1 }),
@@ -645,12 +727,13 @@ local function screenCard(innerW)
 
     -- 5. most used (top 5)
     local list = {}
+    otherSec = sums["_other"] or 0
     if selDay ~= nil then
       listTitle = selDay.label .. " " .. string.sub(selDay.d, 9, 10) .. " · apps used"
     elseif range.k == "today" then
       listTitle = "Apps used today"
     else
-      listTitle = "Apps used · " .. string.lower(range.label) .. " (tap a bar to pick a day)"
+      listTitle = "Apps used · " .. string.lower(range.label) .. (screenFocus and "" or " (tap a bar to pick a day)")
     end
     for _, a in ipairs(screen.apps) do
       if (sums[a.id] or 0) > 0 then
@@ -677,7 +760,7 @@ local function screenCard(innerW)
           ui.column({ gap = 4, flexGrow = 1 }, {
             ui.row({ align = "center", gap = 6 }, {
               ui.label({ text = e.a.name, fontSize = 12, color = "on_surface", maxLines = 1, flexGrow = 1 }),
-              ui.label({ text = fmtDur(e.sec), fontSize = 12, fontWeight = "bold", color = "on_surface" }),
+              ui.label({ text = fmtDur(e.sec) .. (screenFocus and ("  ·  " .. string.format("%d%%", math.floor(100 * e.sec / math.max(total, 1) + 0.5))) or ""), fontSize = 12, fontWeight = "bold", color = "on_surface" }),
             }),
             ui.progress({ progress = e.sec / top, fill = "primary/0.40", track = "surface_container_high", radius = 3, height = 4 }),
           }),
@@ -688,12 +771,25 @@ local function screenCard(innerW)
 
   local kids = { sectionTitle("device-desktop", "Screen time"), ui.column({ gap = 10 }, rows) }
   if listTitle ~= nil then
-    table.insert(kids, ui.label({ text = listTitle, fontSize = 11, fontWeight = "bold", color = "on_surface_variant", maxLines = 1 }))
+    local headKids = { ui.label({ text = listTitle, fontSize = 11, fontWeight = "bold", color = "on_surface_variant", maxLines = 1, flexGrow = 1 }) }
+    if not screenFocus then
+      table.insert(headKids, ui.button({
+        glyph = "arrows-maximize",
+        variant = "ghost",
+        controlSize = "sm",
+        tooltip = "Expand",
+        onClick = function()
+          screenFocus = true
+          update()
+        end,
+      }))
+    end
+    table.insert(kids, ui.row({ gap = 6, align = "center" }, headKids))
     if #listRows == 0 then
       table.insert(listRows, ui.label({ text = "Nothing recorded for this period.", fontSize = 12, color = "on_surface_variant" }))
     end
     table.insert(kids, ui.scroll({ gap = 8, flexGrow = 1 }, listRows))
-    local hidden = (screen ~= nil and screen.hidden) or 0
+    local hidden = otherSec
     if loadingMore and os.time() - loadingSince > 20 then
       loadingMore = false
     end
@@ -720,17 +816,129 @@ local function screenCard(innerW)
         end,
       }, {
         ui.glyph({ name = "chevron-down", size = 15, color = "primary" }),
-        ui.label({ text = "Show " .. hidden .. " more apps", fontSize = 12, color = "on_surface" }),
+        ui.label({ text = "Show more apps (+" .. fmtDur(hidden) .. " in smaller ones)", fontSize = 12, color = "on_surface" }),
       }))
     end
   end
-  return card({ flexGrow = 1 }, kids)
+  if screenFocus and listTitle ~= nil then
+    kids[1] = ui.row({ gap = 8, align = "center" }, {
+      ui.button({
+        glyph = "arrow-left",
+        variant = "ghost",
+        controlSize = "sm",
+        tooltip = "Back",
+        onClick = function()
+          screenFocus = false
+          update()
+        end,
+      }),
+      ui.label({ text = "Screen time", fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+    })
+    kids[2] = ui.column({ gap = 10 }, {
+      rangeToggle(),
+      ui.column({ gap = 0 }, {
+        ui.label({ text = fmtDur(focusTotal), fontSize = 28, fontWeight = "bold", color = "on_surface" }),
+        ui.label({ text = focusLabel, fontSize = 11, color = "on_surface_variant" }),
+      }),
+    })
+  end
+  return card({ flexGrow = 1, padding = CHART_H < 84 and 10 or 16, gap = CHART_H < 84 and 6 or 10 }, kids)
 end
 
 
 
 
 ------------------------------------------------------------------ system
+
+------------------------------------------------------------------ CPU governor (needs /usr/local/bin/set-governor + sudoers rule)
+
+local GOV_DIR = "/sys/devices/system/cpu/cpu0/cpufreq/"
+local govList = nil
+local govCurrent = nil
+local GOV_TIPS = {
+  performance = "Max clock speed, most power use",
+  powersave = "Lowest clock speed, saves power",
+  schedutil = "Scales with load (scheduler driven)",
+  ondemand = "Jumps up fast under load",
+  conservative = "Scales up and down gradually",
+  userspace = "Speed set by a program",
+}
+
+local function readGovernors()
+  local raw = noctalia.readFile(GOV_DIR .. "scaling_available_governors")
+  local list = {}
+  if raw ~= nil then
+    for g in string.gmatch(raw, "%S+") do
+      table.insert(list, g)
+    end
+  end
+  return list
+end
+
+local function readGovernor()
+  local raw = noctalia.readFile(GOV_DIR .. "scaling_governor")
+  if raw == nil then
+    return nil
+  end
+  return noctalia.string.trim(raw)
+end
+
+local function setGovernor(g)
+  govCurrent = g
+  noctalia.runAsync({ "sudo", "-n", "/usr/local/bin/set-governor", g }, function(result)
+    govCurrent = readGovernor()
+    if result.exitCode ~= 0 then
+      noctalia.notifyError("Dashboard", "Could not set governor: " .. tostring(result.stderr))
+    end
+    update()
+  end)
+  update()
+end
+
+local function governorRow()
+  if govList == nil then
+    govList = readGovernors()
+  end
+  if #govList == 0 then
+    return nil
+  end
+  govCurrent = readGovernor() or govCurrent
+  local lines = {}
+  for first = 1, #govList, 3 do
+    local pills = {}
+    for i = first, math.min(first + 2, #govList) do
+      local g = govList[i]
+      local active = (g == govCurrent)
+      table.insert(pills, ui.row({
+        key = "gov-" .. g,
+        flexGrow = 1,
+        justify = "center",
+        paddingV = 6,
+        radius = 9,
+        fill = active and "primary" or "surface_container_high",
+        tooltip = GOV_TIPS[g] or g,
+        onClick = function()
+          if not active then
+            setGovernor(g)
+          end
+        end,
+      }, {
+        ui.label({
+          text = string.upper(string.sub(g, 1, 1)) .. string.sub(g, 2),
+          fontSize = 12,
+          fontWeight = active and "bold" or "normal",
+          color = active and "on_primary" or "on_surface",
+          maxLines = 1,
+        }),
+      }))
+    end
+    table.insert(lines, ui.row({ gap = 6 }, pills))
+  end
+  return ui.column({ gap = 6 }, {
+    ui.label({ text = "CPU governor", fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }),
+    ui.column({ gap = 6 }, lines),
+  })
+end
 
 local function systemCard()
   local stats = noctalia.systemStats()
@@ -759,6 +967,10 @@ local function systemCard()
     if #extra > 0 then
       table.insert(rows, ui.label({ text = table.concat(extra, "  ·  "), fontSize = 11, color = "on_surface_variant" }))
     end
+  end
+  local gov = governorRow()
+  if gov ~= nil then
+    table.insert(rows, gov)
   end
   return card({}, {
     sectionTitle("cpu", "System"),
@@ -929,16 +1141,16 @@ end
 
 local function avatarNode()
   if profile ~= nil and profile.avatar ~= nil and profile.avatar ~= "" then
-    return ui.image({ path = profile.avatar, width = 68, height = 68, radius = 34, fit = "cover" })
+    return ui.image({ path = profile.avatar, width = AVATAR, height = AVATAR, radius = math.floor(AVATAR / 2), fit = "cover" })
   end
   local initial = "?"
   if profile ~= nil and profile.name ~= nil and profile.name ~= "" then
     initial = string.upper(string.sub(profile.name, 1, 1))
   end
   return ui.column({
-    width = 68,
-    height = 68,
-    radius = 34,
+    width = AVATAR,
+    height = AVATAR,
+    radius = math.floor(AVATAR / 2),
     fill = "primary_container",
     align = "center",
     justify = "center",
@@ -996,6 +1208,14 @@ local function outputGeometry()
 end
 
 function update()
+  local anim = animProgress()
+  if animClosing and anim <= 0 then
+    finishClose()
+    return
+  end
+  if anim >= 1 and not animClosing then
+    layer.setNeedsFrameTick(false)
+  end
   local g = outputGeometry()
   local scale = (g ~= nil and g.scale ~= nil and g.scale > 0) and g.scale or 1
   local logicalW = g ~= nil and (g.width / scale) or 1280
@@ -1010,7 +1230,14 @@ function update()
   local cardW = math.min(math.floor(logicalW * 0.96), math.max(760, math.min(sz.maxW, math.floor(logicalW * sz.w))))
   local cardH = math.min(math.floor(logicalH * 0.96), math.max(520, math.min(sz.maxH, math.floor(logicalH * sz.h))))
 
+  local short = cardH < 760
+  CHART_H = short and 40 or 84
+  AVATAR = short and 48 or 68
+  HERO_FS = short and 20 or 28
   local pad, colGap = 22, 14
+  if short then
+    pad, colGap = 14, 10
+  end
   local usable = cardW - pad * 2 - colGap
   local leftW = math.floor(usable * 3 / 5)
   local rightW = usable - leftW
@@ -1033,7 +1260,7 @@ function update()
   else
     local ggap = 3
     local ghInner = leftW - 28
-    local cell = math.max(4, math.min(13, math.floor(ghInner / weeks) - ggap))
+    local cell = math.max(4, math.min(short and 9 or 13, math.floor(ghInner / weeks) - ggap))
     left = ui.column({ gap = colGap, flexGrow = 3 }, {
       githubCard(ghInner, cell, ggap, leftW),
       ui.row({ gap = colGap, flexGrow = 1 }, { agendaCard(), screenCard(screenInnerW) }),
@@ -1042,6 +1269,7 @@ function update()
   end
 
   local main = ui.column({
+    opacity = anim,
     width = cardW,
     height = cardH,
     fill = "surface",
@@ -1059,12 +1287,19 @@ function update()
   })
 
   layer.render(ui.column({
-    fill = "scrim/0.55",
+    fill = string.format("scrim/%.2f", 0.55 * anim),
     flexGrow = 1,
     align = "center",
     justify = "center",
     onClick = closeDash,
-  }, { main }))
+  }, {
+    ui.box({ key = "slide", width = 1, height = math.floor(SLIDE * (1 - anim)), fill = "surface_container/0" }),
+    main,
+  }))
+end
+
+function onFrameTick(_deltaMs)
+  update()
 end
 
 update()
