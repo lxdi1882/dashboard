@@ -3208,12 +3208,14 @@ todoUi.popoverRenderer.node = function()
         end
       end
       if not isTask and option.kind == "category" then
-        table.insert(rows, ui.row({ height = 29, gap = 1 }, {
+        -- Keep a clear gutter at the right edge: Noctalia draws the scroll thumb
+        -- over the scroll contents, so full-width action buttons would sit beneath it.
+        table.insert(rows, ui.row({ width = 198, height = 29, gap = 1 }, {
           ui.button({
             key = "todo-popover-option-" .. index,
             text = option.label,
             glyph = selected and "check" or option.glyph,
-            width = 178, height = 29, controlSize = "sm", contentAlign = "start",
+            width = 146, height = 29, controlSize = "sm", contentAlign = "start",
             variant = selected and "secondary" or "ghost",
             onClick = chooseOption,
           }),
@@ -3244,7 +3246,7 @@ todoUi.popoverRenderer.node = function()
           key = "todo-popover-option-" .. index,
           text = option.label,
           glyph = selected and "check" or option.glyph,
-          height = 29, width = 228, controlSize = "sm", contentAlign = "start",
+          height = 29, width = 198, controlSize = "sm", contentAlign = "start",
           variant = selected and "secondary" or "ghost",
           onClick = chooseOption,
         }))
