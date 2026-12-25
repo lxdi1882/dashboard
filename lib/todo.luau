@@ -1,7 +1,8 @@
 --!nonstrict
 -- Shared to-do logic for the nightwatch75/todo file format:
---   { version, sort = "priority" | "manual", tasks = [ { id, text, priority, done } ] }
--- (a bare array of tasks is also understood and written back the same way)
+--   { version, sort = "priority" | "manual", categories = [string],
+--     tasks = [ { id, text, priority, done, category? } ] }
+-- Bare task arrays remain supported and are promoted when categories are created.
 
 local M = {}
 
@@ -27,7 +28,29 @@ function M.path()
 end
 
 local function empty(path)
-  return { ok = false, path = path, items = {}, open = 0, done = 0 }
+  return { ok = false, path = path, items = {}, categories = {}, open = 0, done = 0 }
+end
+
+local function cleanCategory(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  local name = string.gsub(value, "^%s*(.-)%s*$", "%1")
+  return name ~= "" and name or nil
+end
+
+local function addCategory(categories, byKey, value)
+  local name = cleanCategory(value)
+  if name == nil then
+    return nil
+  end
+  local key = string.lower(name)
+  if byKey[key] ~= nil then
+    return byKey[key]
+  end
+  byKey[key] = name
+  table.insert(categories, name)
+  return name
 end
 
 function M.load(path)
@@ -36,35 +59,45 @@ function M.load(path)
     return empty(path)
   end
   local data = noctalia.json.decode(raw)
-  if data == nil then
+  if type(data) ~= "table" then
     return empty(path)
   end
   local tasks = data.tasks
   if tasks == nil and data[1] ~= nil then
     tasks = data
   end
-  tasks = tasks or {}
+  tasks = type(tasks) == "table" and tasks or {}
 
-  -- one list: finished tasks stay where they are (checked), only delete removes them
+  local categories, categoryByKey = {}, {}
+  if type(data.categories) == "table" then
+    for _, name in ipairs(data.categories) do
+      addCategory(categories, categoryByKey, name)
+    end
+  end
+
+  -- Finished tasks stay checked in place; only delete removes them.
   local all, open, finished = {}, 0, 0
   local nextTask
   for i, t in ipairs(tasks) do
-    local isDone = t.done == true
-    if isDone then
-      finished = finished + 1
-    else
-      open = open + 1
-    end
-    local item = {
-      id = t.id ~= nil and tostring(t.id) or "",
-      text = tostring(t.text or ""),
-      pr = M.weight(t.priority),
-      idx = i,
-      done = isDone,
-    }
-    table.insert(all, item)
-    if not isDone and string.find(item.text, "%S") and (nextTask == nil or item.pr > nextTask.pr) then
-      nextTask = item
+    if type(t) == "table" then
+      local isDone = t.done == true
+      if isDone then
+        finished = finished + 1
+      else
+        open = open + 1
+      end
+      local item = {
+        id = t.id ~= nil and tostring(t.id) or "",
+        text = tostring(t.text or ""),
+        pr = M.weight(t.priority),
+        idx = i,
+        done = isDone,
+        category = addCategory(categories, categoryByKey, t.category),
+      }
+      table.insert(all, item)
+      if not isDone and string.find(item.text, "%S") and (nextTask == nil or item.pr > nextTask.pr) then
+        nextTask = item
+      end
     end
   end
   if data.sort ~= "manual" then
@@ -80,7 +113,7 @@ function M.load(path)
   for i = 1, math.min(#all, 80) do
     table.insert(shown, all[i])
   end
-  return { ok = true, path = path, items = shown, open = open, done = finished, nextTask = nextTask }
+  return { ok = true, path = path, items = shown, categories = categories, open = open, done = finished, nextTask = nextTask }
 end
 
 function M.find(tasks, ref)
@@ -114,30 +147,36 @@ function M.priorityValue(tasks, w)
   return ({ "low", "medium", "high" })[w]
 end
 
--- Read -> let fn edit the tasks array -> write back. Returns true on success.
-function M.mutate(path, fn)
+-- Read -> let fn edit the tasks array and optional document metadata -> write back.
+function M.mutate(path, fn, promoteArray)
   local data = nil
   local raw = noctalia.readFile(path)
   if raw ~= nil then
     data = noctalia.json.decode(raw)
   end
-  if data == nil then
+  if type(data) ~= "table" then
     data = { version = 2, sort = "priority", tasks = {} }
     local dir = string.match(path, "^(.*)/[^/]+$")
     if dir ~= nil then
       noctalia.mkdirAll(dir)
     end
   end
-  local tasks = data.tasks
-  if tasks == nil then
-    if data[1] ~= nil then
-      tasks = data
-    else
-      data.tasks = {}
-      tasks = data.tasks
+
+  local rawArray = raw ~= nil and string.match(raw, "^%s*%[") ~= nil
+  local bareArray = data.tasks == nil and (data[1] ~= nil or rawArray)
+  local tasks
+  if bareArray then
+    tasks = data
+    if promoteArray then
+      data = { version = 2, sort = "priority", tasks = tasks }
+      bareArray = false
     end
+  else
+    tasks = type(data.tasks) == "table" and data.tasks or {}
+    data.tasks = tasks
   end
-  fn(tasks)
+
+  fn(tasks, data)
   local out = noctalia.json.encode(data, true)
   if out == nil then
     return false

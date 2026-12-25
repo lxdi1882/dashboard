@@ -2189,10 +2189,45 @@ end
 
 local inputGen = 0
 local pendingText = ""
+local pendingCategory = ""
+local categoryInputGen = 0
+local categoryEditorVisible = false
+local categoryMessage = ""
+local todoCategoryFilterKind = "all"
+local todoCategoryFilterName = ""
+local categoryFilterMenuOpen = false
+local taskCategoryOpenIdx = nil
 
 local function reloadTodo()
   todo = Todo.load(Todo.path())
   noctalia.state.set("todo", todo)
+  update()
+end
+
+local function setTodoCategoryFilter(kind, name)
+  todoCategoryFilterKind = kind
+  todoCategoryFilterName = name or ""
+  categoryFilterMenuOpen = false
+  taskCategoryOpenIdx = nil
+  animateView(2, 0.12)
+  update()
+end
+
+local function toggleTodoCategoryMenu()
+  categoryFilterMenuOpen = not categoryFilterMenuOpen
+  taskCategoryOpenIdx = nil
+  animateView(categoryFilterMenuOpen and -2 or 2, 0.08)
+  update()
+end
+
+local function toggleTaskCategoryPicker(ref)
+  if taskCategoryOpenIdx == ref.idx then
+    taskCategoryOpenIdx = nil
+  else
+    taskCategoryOpenIdx = ref.idx
+  end
+  categoryFilterMenuOpen = false
+  animateView(taskCategoryOpenIdx == nil and 2 or -2, 0.08)
   update()
 end
 
@@ -2201,6 +2236,7 @@ local function addTask(text)
   if text == "" then
     return
   end
+  local category = todoCategoryFilterKind == "category" and todoCategoryFilterName or nil
   local saved = Todo.mutate(Todo.path(), function(tasks)
     local numericId = false
     for _, t in ipairs(tasks) do
@@ -2210,16 +2246,20 @@ local function addTask(text)
       end
     end
     local id = numericId and noctalia.nowMs() or tostring(noctalia.nowMs())
-    table.insert(tasks, { id = id, text = text, priority = Todo.priorityValue(tasks, 2), done = false })
+    table.insert(tasks, {
+      id = id, text = text, priority = Todo.priorityValue(tasks, 2), done = false, category = category,
+    })
   end)
   if saved then
     pendingText = ""
     inputGen = inputGen + 1
     reloadTodo()
+    animateView(2, 0.08)
   end
 end
 
 local function toggleTask(ref)
+  taskCategoryOpenIdx = nil
   Todo.mutate(Todo.path(), function(tasks)
     local i = Todo.find(tasks, ref)
     if i ~= nil then
@@ -2230,6 +2270,7 @@ local function toggleTask(ref)
 end
 
 local function deleteTask(ref)
+  taskCategoryOpenIdx = nil
   Todo.mutate(Todo.path(), function(tasks)
     local i = Todo.find(tasks, ref)
     if i ~= nil then
@@ -2248,6 +2289,82 @@ local function cyclePriority(ref)
     end
   end)
   reloadTodo()
+end
+
+local function closeCategoryEditor()
+  categoryEditorVisible = false
+  pendingCategory = ""
+  categoryMessage = ""
+  categoryInputGen = categoryInputGen + 1
+  animateView(2, 0.08)
+  update()
+end
+
+local function openCategoryEditor()
+  categoryEditorVisible = true
+  categoryFilterMenuOpen = false
+  taskCategoryOpenIdx = nil
+  pendingCategory = ""
+  categoryMessage = ""
+  categoryInputGen = categoryInputGen + 1
+  animateView(-2, 0.08)
+  update()
+end
+
+local function createCategory(text)
+  local name = noctalia.string.trim(text or pendingCategory or "")
+  if name == "" then
+    categoryMessage = "Give the category a name first."
+    update()
+    return
+  end
+
+  local storedName = name
+  local saved = Todo.mutate(Todo.path(), function(_, data)
+    local categories = type(data.categories) == "table" and data.categories or {}
+    data.categories = categories
+    local exists = false
+    for _, category in ipairs(categories) do
+      if type(category) == "string" and string.lower(category) == string.lower(name) then
+        storedName = category
+        exists = true
+        break
+      end
+    end
+    if not exists then
+      table.insert(categories, name)
+    end
+  end, true)
+  if not saved then
+    categoryMessage = "Could not save that category."
+    update()
+    return
+  end
+
+  todoCategoryFilterKind = "category"
+  todoCategoryFilterName = storedName
+  categoryFilterMenuOpen = false
+  taskCategoryOpenIdx = nil
+  categoryEditorVisible = false
+  pendingCategory = ""
+  categoryMessage = ""
+  categoryInputGen = categoryInputGen + 1
+  reloadTodo()
+  animateView(3, 0.12)
+  noctalia.notify("To-do", "Category ready: " .. storedName)
+end
+
+local function setTaskCategory(ref, category)
+  Todo.mutate(Todo.path(), function(tasks)
+    local i = Todo.find(tasks, ref)
+    if i ~= nil then
+      tasks[i].category = category
+    end
+  end)
+  taskCategoryOpenIdx = nil
+  categoryFilterMenuOpen = false
+  reloadTodo()
+  animateView(2, 0.10)
 end
 
 local PRIORITY_NAMES = { [0] = "No priority", "Low", "Medium", "High" }
@@ -2277,6 +2394,14 @@ local function todoRow(task, expanded, wide)
     }),
   }
   if expanded then
+    table.insert(children, ui.button({
+      key = "task-category-" .. task.idx, text = task.category or "Uncategorized",
+      glyph = taskCategoryOpenIdx == task.idx and "chevron-up" or "chevron-down",
+      width = wide and 176 or 132, controlSize = "sm",
+      variant = task.category ~= nil and "secondary" or "ghost",
+      tooltip = "Choose a category for this task",
+      onClick = function() toggleTaskCategoryPicker(task) end,
+    }))
     table.insert(children, ui.row({
       height = 32, gap = 4, paddingH = 6, align = "center", radius = 8,
       fill = "surface_container_high", tooltip = priority .. " · Click to change priority",
@@ -2289,6 +2414,17 @@ local function todoRow(task, expanded, wide)
       key = "task-remove-" .. task.idx, glyph = "trash", variant = "ghost", controlSize = "sm",
       width = 32, tooltip = "Remove task", onClick = function() deleteTask(task) end,
     }))
+  elseif task.category ~= nil then
+    table.insert(children, ui.row({
+      width = 104, height = 26, gap = 4, paddingH = 6, align = "center", radius = 8,
+      fill = "secondary_container", tooltip = "Category: " .. task.category,
+    }, {
+      ui.glyph({ name = "folder", size = 13, color = "on_secondary_container" }),
+      ui.label({ text = task.category, fontSize = 11, color = "on_secondary_container", maxLines = 1, maxWidth = 78 }),
+    }))
+    if task.pr >= 3 then
+      table.insert(children, ui.glyph({ name = "flag", size = 14, color = tone }))
+    end
   elseif task.pr >= 3 then
     table.insert(children, ui.glyph({ name = "flag", size = 14, color = tone }))
   end
@@ -2298,10 +2434,50 @@ local function todoRow(task, expanded, wide)
   }, children)
 end
 
+local function taskCategoryMenu(task)
+  local choices = {
+    ui.button({
+      key = "task-category-none-" .. task.idx,
+      text = "Uncategorized", glyph = task.category == nil and "check" or "folder",
+      controlSize = "sm", variant = task.category == nil and "primary" or "ghost",
+      onClick = function() setTaskCategory(task, nil) end,
+    }),
+  }
+  for i, category in ipairs(todo.categories or {}) do
+    local selected = task.category == category
+    table.insert(choices, ui.button({
+      key = "task-category-choice-" .. task.idx .. "-" .. i,
+      text = category, glyph = selected and "check" or "folder",
+      controlSize = "sm", variant = selected and "primary" or "ghost",
+      onClick = function() setTaskCategory(task, category) end,
+    }))
+  end
+  return ui.column({
+    key = "task-category-menu-" .. task.idx, padding = 6, gap = 4,
+    fill = "surface_container", radius = 10, border = "outline_variant", borderWidth = 1,
+  }, {
+    ui.row({ height = 32, gap = 6, align = "center" }, {
+      ui.glyph({ name = "folder", size = 15, color = "primary" }),
+      ui.label({ text = "Move to category", fontSize = 12, color = "on_surface_variant", flexGrow = 1 }),
+      ui.button({
+        glyph = "close", variant = "ghost", controlSize = "sm", width = 32,
+        tooltip = "Close category menu", onClick = function() toggleTaskCategoryPicker(task) end,
+      }),
+    }),
+    ui.column({ gap = 3 }, choices),
+  })
+end
+
 local function quickTaskInput()
+  local placeholder = "Add a task…"
+  if todoCategoryFilterKind == "category" then
+    placeholder = "Add to " .. todoCategoryFilterName .. "…"
+  elseif todoCategoryFilterKind == "uncategorized" then
+    placeholder = "Add an uncategorized task…"
+  end
   return ui.row({ height = 32, gap = 4, align = "center" }, {
     ui.input({
-      key = "todo-in-" .. inputGen, value = pendingText, placeholder = "Add a task…", height = 32, flexGrow = 1,
+      key = "todo-in-" .. inputGen, value = pendingText, placeholder = placeholder, height = 32, flexGrow = 1,
       onChange = function(value) pendingText = value end, onSubmit = addTask,
     }),
     ui.button({
@@ -2309,6 +2485,77 @@ local function quickTaskInput()
       tooltip = "Add task", onClick = function() addTask(pendingText) end,
     }),
   })
+end
+
+local function todoCategoryFilter()
+  local label = "All tasks"
+  if todoCategoryFilterKind == "uncategorized" then
+    label = "Uncategorized"
+  elseif todoCategoryFilterKind == "category" then
+    label = todoCategoryFilterName
+  end
+  return ui.button({
+    key = "todo-category-filter", text = "Filter · " .. label,
+    glyph = categoryFilterMenuOpen and "chevron-up" or "chevron-down",
+    controlSize = "sm", variant = todoCategoryFilterKind == "all" and "outline" or "secondary",
+    flexGrow = 1, enabled = not categoryEditorVisible,
+    tooltip = "Filter tasks by category",
+    onClick = toggleTodoCategoryMenu,
+  })
+end
+
+local function todoCategoryMenu()
+  local choices = {}
+  local function option(index, label, kind, name, active, glyph)
+    table.insert(choices, ui.button({
+      key = "todo-category-option-" .. index,
+      text = label, glyph = active and "check" or glyph, controlSize = "sm",
+      variant = active and "primary" or "ghost",
+      onClick = function() setTodoCategoryFilter(kind, name) end,
+    }))
+  end
+  option(1, "All tasks", "all", "", todoCategoryFilterKind == "all", "list-check")
+  option(2, "Uncategorized", "uncategorized", "", todoCategoryFilterKind == "uncategorized", "folder-x")
+  for i, category in ipairs(todo.categories or {}) do
+    option(i + 2, category, "category", category,
+      todoCategoryFilterKind == "category" and todoCategoryFilterName == category, "folder")
+  end
+  return ui.scroll({
+    key = "todo-category-menu", height = math.min(196, #choices * 36 + 8),
+    padding = 5, gap = 3, fill = "surface_container", radius = 10,
+    border = "outline_variant", borderWidth = 1,
+  }, choices)
+end
+
+local function categoryEditor()
+  local children = {
+    ui.row({ height = 32, gap = 5, align = "center" }, {
+      ui.label({ text = "Category", fontSize = 12, color = "on_surface_variant", maxLines = 1 }),
+      ui.input({
+        key = "todo-category-in-" .. categoryInputGen, placeholder = "Category name…", height = 32, flexGrow = 1,
+        onChange = function(value)
+          pendingCategory = value
+          if categoryMessage ~= "" then
+            categoryMessage = ""
+            update()
+          end
+        end,
+        onSubmit = createCategory,
+      }),
+      ui.button({
+        text = "Create", glyph = "check", controlSize = "sm", variant = "primary",
+        tooltip = "Create category", onClick = function() createCategory(pendingCategory) end,
+      }),
+      ui.button({
+        glyph = "close", variant = "ghost", controlSize = "sm", width = 32,
+        tooltip = "Cancel category creation", onClick = closeCategoryEditor,
+      }),
+    }),
+  }
+  if categoryMessage ~= "" then
+    table.insert(children, ui.label({ text = categoryMessage, height = 18, fontSize = 12, color = "error", maxLines = 1 }))
+  end
+  return ui.column({ gap = 4 }, children)
 end
 
 local function todoCard(width, height, expanded)
@@ -2319,8 +2566,18 @@ local function todoCard(width, height, expanded)
 
   local rows = {}
   if loaded then
-    local wide = width >= 490
+    local wide = width >= 560
     if expanded then
+      local categoryToolbar = { todoCategoryFilter() }
+      if not categoryEditorVisible then
+        table.insert(categoryToolbar, ui.button({
+          text = "New category", glyph = "plus", controlSize = "sm", variant = "secondary",
+          tooltip = "Create a task category", onClick = openCategoryEditor,
+        }))
+      end
+      table.insert(children, ui.row({ height = 32, gap = 6, align = "center" }, categoryToolbar))
+      if categoryFilterMenuOpen then table.insert(children, todoCategoryMenu()) end
+      if categoryEditorVisible then table.insert(children, categoryEditor()) end
       local function tab(id, text)
         local active = todoFilter == id
         return ui.button({
@@ -2328,6 +2585,7 @@ local function todoCard(width, height, expanded)
           variant = active and "primary" or "ghost", glyph = active and "check" or "",
           onClick = function()
             todoFilter = id
+            animateView(2, 0.08)
             update()
           end,
         })
@@ -2337,7 +2595,15 @@ local function todoCard(width, height, expanded)
         tab("done", "Completed (" .. todo.done .. ")"),
       }))
       for _, task in ipairs(todo.items) do
-        if task.done == (todoFilter == "done") then table.insert(rows, todoRow(task, true, wide)) end
+        local categoryMatches = todoCategoryFilterKind == "all"
+          or (todoCategoryFilterKind == "uncategorized" and task.category == nil)
+          or (todoCategoryFilterKind == "category" and task.category == todoCategoryFilterName)
+        if categoryMatches and task.done == (todoFilter == "done") then
+          table.insert(rows, todoRow(task, true, wide))
+          if taskCategoryOpenIdx == task.idx then
+            table.insert(rows, taskCategoryMenu(task))
+          end
+        end
       end
     else
       local open = {}
@@ -2354,12 +2620,17 @@ local function todoCard(width, height, expanded)
   end
   local empty = todo == nil and "Loading…"
     or not loaded and "Add your first task"
-    or expanded and todoFilter == "done" and "No completed tasks"
+    or expanded and #rows == 0 and todoCategoryFilterKind == "category" and ("No tasks in " .. todoCategoryFilterName)
+    or expanded and #rows == 0 and todoCategoryFilterKind == "uncategorized" and "No uncategorized tasks"
+    or expanded and #rows == 0 and todoFilter == "done" and "No completed tasks"
     or "All caught up"
   if #rows == 0 then
     table.insert(children, ui.label({ text = empty, height = 21, fontSize = 12, color = "on_surface_variant", maxLines = 1 }))
   elseif expanded or height >= 174 then
-    table.insert(children, ui.scroll({ key = "todo-list-" .. (expanded and todoFilter or "grid"), gap = 5, flexGrow = 1 }, rows))
+    table.insert(children, ui.scroll({
+      key = "todo-list-" .. (expanded and (todoFilter .. "-" .. todoCategoryFilterKind .. "-" .. todoCategoryFilterName) or "grid"),
+      gap = 5, flexGrow = 1,
+    }, rows))
   else
     table.insert(children, rows[1])
   end
@@ -2780,10 +3051,24 @@ end
 local function cachedTodoCard(width, height)
   local expanded = maximizedCard == "todo"
   local filter = expanded and todoFilter or nil
+  local categoryKind = expanded and todoCategoryFilterKind or nil
+  local categoryName = expanded and todoCategoryFilterName or nil
+  local categoryEditor = expanded and categoryEditorVisible or false
+  local categoryGen = expanded and categoryInputGen or nil
+  local categoryFeedback = expanded and categoryMessage or nil
+  local filterMenuOpen = expanded and categoryFilterMenuOpen or false
+  local taskCategoryOpen = expanded and taskCategoryOpenIdx or nil
   if todoCache == nil or todoCache.todo ~= todo or todoCache.width ~= width or todoCache.height ~= height
-      or todoCache.inputGen ~= inputGen or todoCache.expanded ~= expanded or todoCache.filter ~= filter then
+      or todoCache.inputGen ~= inputGen or todoCache.expanded ~= expanded or todoCache.filter ~= filter
+      or todoCache.categoryKind ~= categoryKind or todoCache.categoryName ~= categoryName
+      or todoCache.categoryEditor ~= categoryEditor or todoCache.categoryGen ~= categoryGen
+      or todoCache.categoryFeedback ~= categoryFeedback or todoCache.filterMenuOpen ~= filterMenuOpen
+      or todoCache.taskCategoryOpen ~= taskCategoryOpen then
     todoCache = {
       todo = todo, width = width, height = height, inputGen = inputGen, expanded = expanded, filter = filter,
+      categoryKind = categoryKind, categoryName = categoryName, categoryEditor = categoryEditor,
+      categoryGen = categoryGen, categoryFeedback = categoryFeedback,
+      filterMenuOpen = filterMenuOpen, taskCategoryOpen = taskCategoryOpen,
       node = todoCard(width, height, expanded),
     }
   end
