@@ -2321,39 +2321,69 @@ local function setTaskDescription(ref, description)
 end
 
 local function createCategory(text)
+  local popover = todoUi.categoryPopover
+  local editingCategory = popover ~= nil and popover.editingCategory or nil
   local name = noctalia.string.trim(text or "")
   if name == "" then
-    if todoUi.categoryPopover ~= nil then
-      todoUi.categoryPopover.message = "Enter a category name."
+    if popover ~= nil then
+      popover.message = "Enter a category name."
       update()
     end
     return
   end
 
-  local storedName = name
-  local saved = Todo.mutate(Todo.path(), function(_, data)
-    local categories = type(data.categories) == "table" and data.categories or {}
-    data.categories = categories
-    local exists = false
-    for _, category in ipairs(categories) do
-      if type(category) == "string" and string.lower(category) == string.lower(name) then
-        storedName = category
-        exists = true
-        break
+  if editingCategory ~= nil then
+    for _, category in ipairs(todo and todo.categories or {}) do
+      if category ~= editingCategory and string.lower(category) == string.lower(name) then
+        popover.message = "That category already exists."
+        update()
+        return
       end
     end
-    if not exists then
-      table.insert(categories, name)
+  end
+
+  local storedName = name
+  local saved = Todo.mutate(Todo.path(), function(tasks, data)
+    local categories = type(data.categories) == "table" and data.categories or {}
+    data.categories = categories
+    if editingCategory ~= nil then
+      local found = false
+      for index, category in ipairs(categories) do
+        if type(category) == "string" and string.lower(category) == string.lower(editingCategory) then
+          categories[index] = name
+          found = true
+        end
+      end
+      if not found then table.insert(categories, name) end
+      for _, task in ipairs(tasks) do
+        if type(task) == "table" and type(task.category) == "string"
+            and string.lower(task.category) == string.lower(editingCategory) then
+          task.category = name
+        end
+      end
+    else
+      local exists = false
+      for _, category in ipairs(categories) do
+        if type(category) == "string" and string.lower(category) == string.lower(name) then
+          storedName = category
+          exists = true
+          break
+        end
+      end
+      if not exists then table.insert(categories, name) end
     end
   end, true)
   if not saved then
     return
   end
 
+  if editingCategory ~= nil and todoCategoryFilterKind == "category" and todoCategoryFilterName == editingCategory then
+    todoCategoryFilterName = name
+  end
   closeTodoCategoryPopover()
-  setTodoCategoryFilter("category", storedName)
+  if editingCategory == nil then setTodoCategoryFilter("category", storedName) end
   reloadTodo()
-  noctalia.notify("To-do", "Category ready: " .. storedName)
+  noctalia.notify("To-do", editingCategory ~= nil and "Category renamed." or ("Category ready: " .. storedName))
 end
 
 local function setTaskCategory(ref, category)
@@ -3104,7 +3134,8 @@ todoUi.popoverRenderer.node = function()
 
   local children = {}
   local isTask = popover.kind == "task" and popover.task ~= nil
-  local title = popover.showCreate and "New category" or (isTask and "Choose a category" or "Filter tasks")
+  local title = popover.showCreate and (popover.editingCategory ~= nil and "Edit category" or "New category")
+    or (isTask and "Choose a category" or "Filter tasks")
   local subtitle = isTask and popover.task.text or nil
   local headerLabels = {
     ui.label({ text = title, fontSize = 12, fontWeight = "bold", color = "on_surface", maxLines = 1 }),
@@ -3143,11 +3174,12 @@ todoUi.popoverRenderer.node = function()
     table.insert(children, ui.row({ height = 30, gap = 5, justify = "end" }, {
       ui.button({ text = "Back", controlSize = "sm", variant = "ghost", onClick = function()
         todoUi.categoryPopover.showCreate = false
+        todoUi.categoryPopover.editingCategory = nil
         todoUi.categoryPopover.message = nil
         todoUi.draft = ""
         update()
       end }),
-      ui.button({ text = "Create", glyph = "check", controlSize = "sm", variant = "primary",
+      ui.button({ text = popover.editingCategory ~= nil and "Save" or "Create", glyph = "check", controlSize = "sm", variant = "primary",
         onClick = function() createCategory(todoUi.draft) end }),
     }))
     menuHeight = popover.message ~= nil and 134 or 118
@@ -3168,20 +3200,55 @@ todoUi.popoverRenderer.node = function()
       local selected = isTask and ((option.category or "") == (popover.task.category or ""))
         or not isTask and ((option.kind == todoCategoryFilterKind)
           and (option.kind ~= "category" or option.name == todoCategoryFilterName))
-      table.insert(rows, ui.button({
-        key = "todo-popover-option-" .. index,
-        text = option.label,
-        glyph = selected and "check" or option.glyph,
-        height = 29, width = 228, controlSize = "sm", contentAlign = "start",
-        variant = selected and "secondary" or "ghost",
-        onClick = function()
-          if isTask then
-            setTaskCategory(popover.task, option.category)
-          else
-            setTodoCategoryFilter(option.kind, option.name)
-          end
-        end,
-      }))
+      local chooseOption = function()
+        if isTask then
+          setTaskCategory(popover.task, option.category)
+        else
+          setTodoCategoryFilter(option.kind, option.name)
+        end
+      end
+      if not isTask and option.kind == "category" then
+        table.insert(rows, ui.row({ height = 29, gap = 1 }, {
+          ui.button({
+            key = "todo-popover-option-" .. index,
+            text = option.label,
+            glyph = selected and "check" or option.glyph,
+            width = 178, height = 29, controlSize = "sm", contentAlign = "start",
+            variant = selected and "secondary" or "ghost",
+            onClick = chooseOption,
+          }),
+          ui.button({
+            glyph = "pencil", width = 25, height = 29, controlSize = "sm", variant = "ghost",
+            tooltip = "Edit " .. option.label,
+            onClick = function()
+              todoUi.categoryPopover.showCreate = true
+              todoUi.categoryPopover.editingCategory = option.name
+              todoUi.categoryPopover.pendingDeleteCategory = nil
+              todoUi.categoryPopover.message = nil
+              todoUi.draft = option.name
+              todoUi.draftGen = todoUi.draftGen + 1
+              update()
+            end,
+          }),
+          ui.button({
+            glyph = "trash", width = 25, height = 29, controlSize = "sm", variant = "ghost",
+            tooltip = "Delete " .. option.label,
+            onClick = function()
+              todoUi.categoryPopover.pendingDeleteCategory = option.name
+              update()
+            end,
+          }),
+        }))
+      else
+        table.insert(rows, ui.button({
+          key = "todo-popover-option-" .. index,
+          text = option.label,
+          glyph = selected and "check" or option.glyph,
+          height = 29, width = 228, controlSize = "sm", contentAlign = "start",
+          variant = selected and "secondary" or "ghost",
+          onClick = chooseOption,
+        }))
+      end
     end
     -- Let the menu grow with its categories until six options are visible;
     -- after that the same viewport scrolls instead of covering more tasks.
@@ -3199,21 +3266,64 @@ todoUi.popoverRenderer.node = function()
     }, rows))
     if not isTask then
       table.insert(children, ui.separator({ thickness = 1, color = "outline_variant", spacing = 1 }))
-      table.insert(children, ui.button({
-        text = "Add category…", glyph = "plus", height = 30, width = 228,
-        controlSize = "sm", contentAlign = "start", variant = "ghost",
-        onClick = function()
-          todoUi.categoryPopover.showCreate = true
-          todoUi.categoryPopover.message = nil
-          todoUi.draft = ""
-          todoUi.draftGen = todoUi.draftGen + 1
-          update()
-        end,
-      }))
+      if popover.pendingDeleteCategory ~= nil then
+        table.insert(children, ui.column({ height = 48, gap = 1 }, {
+          ui.label({ text = 'Delete "' .. popover.pendingDeleteCategory .. '"? Tasks become Uncategorized.', height = 17, fontSize = 10, color = "on_surface_variant", maxLines = 1 }),
+          ui.row({ height = 28, gap = 4, justify = "end" }, {
+            ui.button({ text = "Cancel", height = 26, controlSize = "sm", variant = "ghost", onClick = function()
+              todoUi.categoryPopover.pendingDeleteCategory = nil
+              update()
+            end }),
+            ui.button({ text = "Delete", glyph = "trash", height = 26, controlSize = "sm", variant = "destructive", onClick = function()
+              local categoryName = todoUi.categoryPopover.pendingDeleteCategory
+              if categoryName == nil then return end
+              local saved = Todo.mutate(Todo.path(), function(tasks, data)
+                local categories = type(data.categories) == "table" and data.categories or {}
+                data.categories = categories
+                for categoryIndex = #categories, 1, -1 do
+                  local name = categories[categoryIndex]
+                  if type(name) == "string" and string.lower(name) == string.lower(categoryName) then
+                    table.remove(categories, categoryIndex)
+                  end
+                end
+                for _, task in ipairs(tasks) do
+                  if type(task) == "table" and type(task.category) == "string"
+                      and string.lower(task.category) == string.lower(categoryName) then
+                    task.category = nil
+                  end
+                end
+              end, true)
+              if saved then
+                if todoCategoryFilterKind == "category" and todoCategoryFilterName == categoryName then
+                  todoCategoryFilterKind = "all"
+                  todoCategoryFilterName = ""
+                end
+                closeTodoCategoryPopover()
+                reloadTodo()
+                noctalia.notify("To-do", "Category deleted. Its tasks are uncategorized.")
+              end
+            end }),
+          }),
+        }))
+      else
+        table.insert(children, ui.button({
+          text = "Add category…", glyph = "plus", height = 30, width = 228,
+          controlSize = "sm", contentAlign = "start", variant = "ghost",
+          onClick = function()
+            todoUi.categoryPopover.showCreate = true
+            todoUi.categoryPopover.editingCategory = nil
+            todoUi.categoryPopover.pendingDeleteCategory = nil
+            todoUi.categoryPopover.message = nil
+            todoUi.draft = ""
+            todoUi.draftGen = todoUi.draftGen + 1
+            update()
+          end,
+        }))
+      end
     end
     -- Fixed menu chrome plus a bounded list viewport. The scroll node fills
     -- this slot, so extra categories scroll instead of expanding the popup.
-    menuHeight = (isTask and 53 or 92) + scrollHeight
+    menuHeight = (isTask and 53 or (popover.pendingDeleteCategory ~= nil and 110 or 92)) + scrollHeight
   end
 
   local popup = ui.column({
