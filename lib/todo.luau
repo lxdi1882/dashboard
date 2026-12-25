@@ -1,7 +1,7 @@
 --!nonstrict
 -- Shared to-do logic for the nightwatch75/todo file format:
 --   { version, sort = "priority" | "manual", categories = [string],
---     tasks = [ { id, text, priority, done, category? } ] }
+--     tasks = [ { id, text, description?, priority, done, category? } ] }
 -- Bare task arrays remain supported and are promoted when categories are created.
 
 local M = {}
@@ -89,6 +89,7 @@ function M.load(path)
       local item = {
         id = t.id ~= nil and tostring(t.id) or "",
         text = tostring(t.text or ""),
+        description = tostring(t.description or ""),
         pr = M.weight(t.priority),
         idx = i,
         done = isDone,
@@ -182,7 +183,13 @@ function M.mutate(path, fn, promoteArray)
     return false
   end
   out = (string.gsub(out, '"tasks"%s*:%s*{%s*}', '"tasks": []'))
-  local ok, err = noctalia.writeFile(path, out)
+  local temp = path .. ".tmp"
+  local wrote, writeErr = noctalia.writeFile(temp, out)
+  if not wrote then
+    noctalia.notifyError("Dashboard", "Could not save to-do file: " .. tostring(writeErr))
+    return false
+  end
+  local ok, err = noctalia.renameFile(temp, path)
   if not ok then
     noctalia.notifyError("Dashboard", "Could not save to-do file: " .. tostring(err))
     return false
